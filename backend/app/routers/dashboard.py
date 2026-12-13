@@ -1,3 +1,4 @@
+import importlib.util
 import shutil
 import sys
 from pathlib import Path
@@ -13,11 +14,15 @@ from app.db.session import get_db
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
 
-def _tool_available(name: str) -> bool:
+def _tool_available(name: str, python_module: bool = False) -> bool:
     venv_candidate = Path(sys.executable).parent / (
         f"{name}.exe" if sys.platform == "win32" else name
     )
-    return venv_candidate.exists() or shutil.which(name) is not None
+    if venv_candidate.exists() or shutil.which(name) is not None:
+        return True
+    if python_module:
+        return importlib.util.find_spec(name) is not None
+    return False
 
 
 @router.get("/metrics")
@@ -79,11 +84,14 @@ async def get_scanner_health(
     _ = current_user
     tools = [
         ("python-ast", "Python", True),
-        ("ruff", "Python", _tool_available("ruff")),
-        ("bandit", "Python", _tool_available("bandit")),
-        ("javac", "Java", _tool_available("javac")),
-        ("gcc", "C", _tool_available("gcc")),
-        ("g++", "C++", _tool_available("g++")),
+        ("ruff", "Python", _tool_available("ruff", python_module=True)),
+        ("bandit", "Python", _tool_available("bandit", python_module=True)),
+        ("sentinel-java-analyzer", "Java (Syntax, Bugs, Security)", True),
+        ("sentinel-c-analyzer", "C (Syntax, Bugs, Security)", True),
+        ("sentinel-cpp-analyzer", "C++ (Syntax, Bugs, Security)", True),
+        ("javac", "Java Native Compiler", _tool_available("javac")),
+        ("gcc", "C Native Compiler", _tool_available("gcc")),
+        ("g++", "C++ Native Compiler", _tool_available("g++")),
         ("sentinel-universal-rules", "18 Languages", True),
         ("docker-sandbox", "Isolated Execution", _tool_available("docker")),
     ]

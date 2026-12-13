@@ -30,12 +30,13 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def create_access_token(subject: str) -> str:
+def create_access_token(subject: str, email: str = "") -> str:
     """Create a short-lived JWT access token."""
     settings = get_settings()
     now = datetime.now(UTC)
     payload = {
         "sub": subject,
+        "email": email,
         "type": "access",
         "iat": now,
         "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
@@ -48,10 +49,16 @@ def create_refresh_token_value() -> str:
     return secrets.token_urlsafe(48)
 
 
-def decode_access_token(token: str) -> str:
-    """Decode and validate a JWT access token, returning the subject (user_id)."""
+def decode_access_token_claims(token: str) -> tuple[str, str]:
+    """Decode and validate a JWT access token, returning (user_id, email)."""
     settings = get_settings()
     payload = jwt.decode(token, settings.secret_key, algorithms=[_ALGORITHM])
     if payload.get("type") != "access" or not payload.get("sub"):
         raise jwt.InvalidTokenError("Invalid access token")
-    return str(payload["sub"])
+    return str(payload["sub"]), str(payload.get("email") or "")
+
+
+def decode_access_token(token: str) -> str:
+    """Decode and validate a JWT access token, returning the subject (user_id)."""
+    user_id, _ = decode_access_token_claims(token)
+    return user_id

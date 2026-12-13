@@ -1,5 +1,6 @@
-import { ChangeEvent, DragEvent, FormEvent, useEffect, useState } from "react";
-import Editor from "@monaco-editor/react";
+import { ChangeEvent, DragEvent, FormEvent, useEffect, useRef, useState } from "react";
+import Editor, { Monaco } from "@monaco-editor/react";
+import type * as monacoEditor from "monaco-editor";
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
   AgentChatResponse,
@@ -96,6 +97,30 @@ export default function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const editorRef = useRef<monacoEditor.editor.IStandaloneCodeEditor | null>(null);
+  const monacoRef = useRef<Monaco | null>(null);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco) return;
+    const model = editor.getModel();
+    if (!model) return;
+    const markers: monacoEditor.editor.IMarkerData[] = (review?.findings ?? []).map((f) => ({
+      severity:
+        f.severity === "critical" || f.severity === "high"
+          ? monaco.MarkerSeverity.Error
+          : f.severity === "medium"
+            ? monaco.MarkerSeverity.Warning
+            : monaco.MarkerSeverity.Info,
+      message: `[${f.source}] ${f.explanation}`,
+      startLineNumber: Math.max(1, f.line_start),
+      startColumn: 1,
+      endLineNumber: Math.max(1, f.line_end),
+      endColumn: 1000,
+    }));
+    monaco.editor.setModelMarkers(model, "sentinel", markers);
+  }, [review, code]);
 
   const loadSession = async () => {
     const token = localStorage.getItem("access_token");
@@ -716,6 +741,10 @@ export default function App() {
                   language={language}
                   theme="vs-dark"
                   value={code}
+                  onMount={(editor, monaco) => {
+                    editorRef.current = editor;
+                    monacoRef.current = monaco;
+                  }}
                   onChange={(val) => setCode(val ?? "")}
                   options={{ minimap: { enabled: false }, fontSize: 13 }}
                 />
@@ -893,7 +922,11 @@ export default function App() {
                     {review.findings.map((f) => (
                       <div
                         key={f.id}
-                        onClick={() => setSelectedFinding(f)}
+                        onClick={() => {
+                          setSelectedFinding(f);
+                          editorRef.current?.revealLineInCenter(f.line_start);
+                          editorRef.current?.setPosition({ lineNumber: f.line_start, column: 1 });
+                        }}
                         className={`rounded-lg border p-3 text-sm cursor-pointer ${
                           selectedFinding?.id === f.id
                             ? "border-emerald-500 bg-slate-900"

@@ -1,6 +1,13 @@
+import os
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_db_url() -> str:
+    if os.environ.get("VERCEL"):
+        return "sqlite+aiosqlite:////tmp/sentinel_dev.db"
+    return "sqlite+aiosqlite:///./sentinel_dev.db"
 
 
 class Settings(BaseSettings):
@@ -15,7 +22,7 @@ class Settings(BaseSettings):
     secret_key: str = "change-me-in-production"
     log_level: str = "INFO"
 
-    database_url: str = "sqlite+aiosqlite:///./sentinel_dev.db"
+    database_url: str = _default_db_url()
     database_url_sync: str = "sqlite:///./sentinel_dev.db"
     redis_url: str = "redis://localhost:6379/0"
 

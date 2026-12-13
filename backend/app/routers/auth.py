@@ -95,7 +95,7 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> To
     await db.commit()
 
     return TokenResponse(
-        access_token=create_access_token(user.id),
+        access_token=create_access_token(user.id, user.email),
         refresh_token=raw_refresh,
     )
 
@@ -170,7 +170,7 @@ async def guest_login(db: AsyncSession = Depends(get_db)) -> TokenResponse:
     await db.commit()
 
     return TokenResponse(
-        access_token=create_access_token(user.id),
+        access_token=create_access_token(user.id, user.email),
         refresh_token=raw_refresh,
     )
 

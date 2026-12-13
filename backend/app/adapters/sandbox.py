@@ -161,18 +161,41 @@ def run_code_in_sandbox(req: SandboxCodeRunRequest) -> SandboxRunResult:
         if lang == "python":
             (tmp / "main.py").write_text(req.code, encoding="utf-8")
             cmd = [sys.executable, "main.py"]
-        elif lang == "javascript":
+        elif lang == "sql":
+            runner = (
+                "import sqlite3, sys\n"
+                "conn = sqlite3.connect(':memory:')\n"
+                "sql = open('query.sql', encoding='utf-8').read()\n"
+                "for stmt in [s.strip() for s in sql.split(';') if s.strip()]:\n"
+                "    cur = conn.execute(stmt)\n"
+                "    if cur.description:\n"
+                "        cols = [d[0] for d in cur.description]\n"
+                "        print(' | '.join(cols))\n"
+                "        for row in cur.fetchall():\n"
+                "            print(' | '.join(str(x) for x in row))\n"
+                "conn.commit()\n"
+            )
+            (tmp / "query.sql").write_text(req.code, encoding="utf-8")
+            (tmp / "_sql_run.py").write_text(runner, encoding="utf-8")
+            cmd = [sys.executable, "_sql_run.py"]
+        elif lang in {"javascript", "typescript"}:
             node = shutil.which("node")
             if node:
-                (tmp / "main.js").write_text(req.code, encoding="utf-8")
-                cmd = [node, "main.js"]
-        elif lang == "java":
-            javac = shutil.which("javac")
-            java_bin = shutil.which("java")
-            if javac and java_bin:
-                (tmp / "Main.java").write_text(req.code, encoding="utf-8")
+                ext = "ts" if lang == "typescript" else "js"
+                (tmp / f"main.{ext}").write_text(req.code, encoding="utf-8")
+                cmd = (
+                    [node, "--experimental-strip-types", f"main.{ext}"]
+                    if lang == "typescript"
+                    else [node, f"main.{ext}"]
+                )
+        elif lang in {"c", "cpp"}:
+            compiler = shutil.which("g++" if lang == "cpp" else "gcc")
+            if compiler:
+                ext = "cpp" if lang == "cpp" else "c"
+                out_bin = str(tmp / ("prog.exe" if sys.platform == "win32" else "prog"))
+                (tmp / f"main.{ext}").write_text(req.code, encoding="utf-8")
                 comp = subprocess.run(
-                    [javac, "Main.java"],
+                    [compiler, f"main.{ext}", "-o", out_bin],
                     cwd=tmpdir,
                     env=safe_env,
                     capture_output=True,
@@ -190,7 +213,84 @@ def run_code_in_sandbox(req: SandboxCodeRunRequest) -> SandboxRunResult:
                         timed_out=False,
                         isolation_mode="subprocess_restricted",
                     )
-                cmd = [java_bin, "-cp", tmpdir, "Main"]
+                cmd = [out_bin]
+        elif lang == "go":
+            go_bin = shutil.which("go")
+            if go_bin:
+                (tmp / "main.go").write_text(req.code, encoding="utf-8")
+                cmd = [go_bin, "run", "main.go"]
+        elif lang == "php":
+            php_bin = shutil.which("php")
+            if php_bin:
+                (tmp / "main.php").write_text(req.code, encoding="utf-8")
+                cmd = [php_bin, "main.php"]
+        elif lang == "ruby":
+            rb_bin = shutil.which("ruby")
+            if rb_bin:
+                (tmp / "main.rb").write_text(req.code, encoding="utf-8")
+                cmd = [rb_bin, "main.rb"]
+        elif lang == "rust":
+            rustc = shutil.which("rustc")
+            if rustc:
+                out_bin = str(tmp / ("prog.exe" if sys.platform == "win32" else "prog"))
+                (tmp / "main.rs").write_text(req.code, encoding="utf-8")
+                comp = subprocess.run(
+                    [rustc, "main.rs", "-o", out_bin],
+                    cwd=tmpdir,
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=req.timeout_seconds,
+                    check=False,
+                )
+                if comp.returncode != 0:
+                    return SandboxRunResult(
+                        passed=False,
+                        exit_code=comp.returncode,
+                        duration_ms=int((time.perf_counter() - start) * 1000),
+                        stdout=comp.stdout[:16_000],
+                        stderr=comp.stderr[:16_000],
+                        timed_out=False,
+                        isolation_mode="subprocess_restricted",
+                    )
+                cmd = [out_bin]
+        elif lang == "shell":
+            bash = shutil.which("bash") or shutil.which("sh")
+            if bash:
+                (tmp / "script.sh").write_text(req.code, encoding="utf-8")
+                cmd = [bash, "script.sh"]
+        elif lang == "java":
+            import re
+
+            javac = shutil.which("javac")
+            java_bin = shutil.which("java")
+            if javac and java_bin:
+                m = re.search(r"\bpublic\s+class\s+(\w+)", req.code) or re.search(
+                    r"\bclass\s+(\w+)", req.code
+                )
+                cls_name = m.group(1) if m else "Main"
+                java_file = f"{cls_name}.java"
+                (tmp / java_file).write_text(req.code, encoding="utf-8")
+                comp = subprocess.run(
+                    [javac, java_file],
+                    cwd=tmpdir,
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=req.timeout_seconds,
+                    check=False,
+                )
+                if comp.returncode != 0:
+                    return SandboxRunResult(
+                        passed=False,
+                        exit_code=comp.returncode,
+                        duration_ms=int((time.perf_counter() - start) * 1000),
+                        stdout=comp.stdout[:16_000],
+                        stderr=comp.stderr[:16_000],
+                        timed_out=False,
+                        isolation_mode="subprocess_restricted",
+                    )
+                cmd = [java_bin, "-cp", tmpdir, cls_name]
 
         if cmd is None:
             return SandboxRunResult(
@@ -198,7 +298,10 @@ def run_code_in_sandbox(req: SandboxCodeRunRequest) -> SandboxRunResult:
                 exit_code=-1,
                 duration_ms=int((time.perf_counter() - start) * 1000),
                 stdout="",
-                stderr=f"Execution runtime for '{lang}' is not installed on this host.",
+                stderr=(
+                    f"Runtime/compiler for '{lang}' is not installed on this host. "
+                    "Use 'Run Static Analysis' or 'Find Bugs & Fix Code' for full inspection."
+                ),
                 timed_out=False,
                 isolation_mode="subprocess_restricted",
             )

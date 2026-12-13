@@ -57,30 +57,42 @@ def _extract_snippet(lines: list[str], start: int, end: int) -> str:
     return "\n".join(lines[s:e])
 
 
-def _venv_tool(name: str) -> str:
+def _venv_tool(name: str) -> list[str] | None:
     candidate = Path(sys.executable).parent / (f"{name}.exe" if sys.platform == "win32" else name)
-    return str(candidate) if candidate.exists() else name
+    if candidate.exists():
+        return [str(candidate)]
+    which = shutil.which(name)
+    if which:
+        return [which]
+    return None
 
 
-def run_ruff(code: str, filename: str) -> list[UnifiedFinding]:
+def run_ruff(code: str, filename: str) -> tuple[list[UnifiedFinding], str | None]:
     lines = code.splitlines()
     findings: list[UnifiedFinding] = []
+    tool = _venv_tool("ruff")
+    cmd = [*tool] if tool else [sys.executable, "-m", "ruff"]
     with tempfile.TemporaryDirectory() as tmpdir:
         target = Path(tmpdir) / Path(filename).name
         target.write_text(code, encoding="utf-8")
-        proc = subprocess.run(
-            [_venv_tool("ruff"), "check", "--output-format", "json", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [*cmd, "check", "--output-format", "json", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except OSError as exc:
+            return findings, f"ruff unavailable: {exc}"
+        if proc.returncode not in (0, 1) and not proc.stdout.strip():
+            return findings, f"ruff exited with code {proc.returncode}: {proc.stderr.strip()[:200]}"
         if not proc.stdout.strip():
-            return findings
+            return findings, None
         try:
             items = json.loads(proc.stdout)
         except json.JSONDecodeError:
-            return findings
+            return findings, "ruff returned invalid JSON output"
 
         for item in items:
             loc = item.get("location", {})
@@ -106,7 +118,7 @@ def run_ruff(code: str, filename: str) -> list[UnifiedFinding]:
                     explanation=f"[{rule_id}] {item.get('message', '')}",
                 )
             )
-    return findings
+    return findings, None
 
 
 def _bandit_severity(val: str) -> SeverityLevel:
@@ -118,25 +130,32 @@ def _bandit_severity(val: str) -> SeverityLevel:
     return mapping.get(val.upper(), "info")
 
 
-def run_bandit(code: str, filename: str) -> list[UnifiedFinding]:
+def run_bandit(code: str, filename: str) -> tuple[list[UnifiedFinding], str | None]:
     lines = code.splitlines()
     findings: list[UnifiedFinding] = []
+    tool = _venv_tool("bandit")
+    cmd = [*tool] if tool else [sys.executable, "-m", "bandit"]
     with tempfile.TemporaryDirectory() as tmpdir:
         target = Path(tmpdir) / Path(filename).name
         target.write_text(code, encoding="utf-8")
-        proc = subprocess.run(
-            [_venv_tool("bandit"), "-f", "json", "-q", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [*cmd, "-f", "json", "-q", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except OSError as exc:
+            return findings, f"bandit unavailable: {exc}"
+        if proc.returncode not in (0, 1) and not proc.stdout.strip():
+            return findings, f"bandit exited with code {proc.returncode}: {proc.stderr.strip()[:200]}"
         if not proc.stdout.strip():
-            return findings
+            return findings, None
         try:
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
-            return findings
+            return findings, "bandit returned invalid JSON output"
 
         for item in data.get("results", []):
             line_start = max(1, int(item.get("line_number", 1)))
@@ -163,7 +182,7 @@ def run_bandit(code: str, filename: str) -> list[UnifiedFinding]:
                     explanation=f"[{rule_id}] {item.get('issue_text', '')}",
                 )
             )
-    return findings
+    return findings, None
 
 
 _JAVA_SECURITY_RULES: list[tuple[str, re.Pattern[str], str, SeverityLevel, str]] = [
@@ -324,8 +343,130 @@ def _run_typed_regex_rules(
     return findings
 
 
+def run_brace_syntax_checks(code: str, filename: str, language: str) -> list[UnifiedFinding]:
+    """Deterministic bracket/brace/semicolon syntax checks for C-family & JVM languages."""
+    findings: list[UnifiedFinding] = []
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    closing = {")": "(", "}": "{", "]": "["}
+    stack: list[tuple[str, int]] = []
+    in_block_comment = False
+
+    for idx, raw_line in enumerate(code.splitlines(), start=1):
+        line = raw_line
+        i = 0
+        in_str: str | None = None
+        while i < len(line):
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < len(line) else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_str:
+                if ch == "\\" and i + 1 < len(line):
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch in pairs:
+                stack.append((ch, idx))
+            elif ch in closing:
+                if not stack or stack[-1][0] != closing[ch]:
+                    findings.append(
+                        UnifiedFinding(
+                            source=f"sentinel-{language}-syntax",
+                            category="bug",
+                            severity="critical",
+                            confidence="tool_confirmed",
+                            cwe=None,
+                            file=filename,
+                            line_start=idx,
+                            line_end=idx,
+                            fingerprint=compute_fingerprint("SYN-BRACE", filename, raw_line),
+                            explanation=f"[SYNTAX] Unmatched closing '{ch}' at line {idx}.",
+                        )
+                    )
+                else:
+                    stack.pop()
+            i += 1
+
+        if in_str is not None:
+            findings.append(
+                UnifiedFinding(
+                    source=f"sentinel-{language}-syntax",
+                    category="bug",
+                    severity="critical",
+                    confidence="tool_confirmed",
+                    cwe=None,
+                    file=filename,
+                    line_start=idx,
+                    line_end=idx,
+                    fingerprint=compute_fingerprint("SYN-STR", filename, raw_line),
+                    explanation=f"[SYNTAX] Unterminated string literal at line {idx}.",
+                )
+            )
+
+        if language in {"java", "c", "cpp"}:
+            stripped = raw_line.split("//", 1)[0].strip()
+            if (
+                stripped
+                and not stripped.startswith(("#", "@", "*", "/*", "//"))
+                and not stripped.endswith((";", "{", "}", ":", ",", "(", "\\"))
+                and not re.match(
+                    r"^(if|else|for|while|switch|case|default|try|catch|finally|public|private|protected|class|struct|interface|package|import)\b",
+                    stripped,
+                )
+                and not re.search(r"\)\s*$", stripped)
+            ):
+                findings.append(
+                    UnifiedFinding(
+                        source=f"sentinel-{language}-syntax",
+                        category="bug",
+                        severity="high",
+                        confidence="tool_confirmed",
+                        cwe=None,
+                        file=filename,
+                        line_start=idx,
+                        line_end=idx,
+                        fingerprint=compute_fingerprint("SYN-SEMI", filename, raw_line),
+                        explanation=f"[SYNTAX] Possible missing semicolon ';' at line {idx}.",
+                    )
+                )
+
+    for opener, ln in stack:
+        findings.append(
+            UnifiedFinding(
+                source=f"sentinel-{language}-syntax",
+                category="bug",
+                severity="critical",
+                confidence="tool_confirmed",
+                cwe=None,
+                file=filename,
+                line_start=ln,
+                line_end=ln,
+                fingerprint=compute_fingerprint("SYN-UNCLOSED", filename, f"{opener}:{ln}"),
+                explanation=f"[SYNTAX] Unclosed '{opener}' opened at line {ln}.",
+            )
+        )
+    return findings
+
+
 def run_java(code: str, filename: str) -> list[UnifiedFinding]:
-    findings = _run_regex_rules(code, filename, "sentinel-java-rules", _JAVA_SECURITY_RULES)
+    findings = run_brace_syntax_checks(code, filename, "java")
+    findings.extend(_run_regex_rules(code, filename, "sentinel-java-rules", _JAVA_SECURITY_RULES))
     findings.extend(_run_typed_regex_rules(code, filename, "sentinel-java-bugs", _JAVA_BUG_RULES))
     javac = shutil.which("javac")
     if not javac:
@@ -365,7 +506,8 @@ def run_java(code: str, filename: str) -> list[UnifiedFinding]:
 
 
 def run_c_cpp(code: str, filename: str, language: str) -> list[UnifiedFinding]:
-    findings = _run_regex_rules(code, filename, f"sentinel-{language}-rules", _C_CPP_SECURITY_RULES)
+    findings = run_brace_syntax_checks(code, filename, language)
+    findings.extend(_run_regex_rules(code, filename, f"sentinel-{language}-rules", _C_CPP_SECURITY_RULES))
     findings.extend(
         _run_typed_regex_rules(code, filename, f"sentinel-{language}-bugs", _C_CPP_BUG_RULES)
     )
@@ -749,25 +891,29 @@ def analyze_code(
     if language == "python":
         scanners_run.extend(["python-ast", "ruff", "bandit"])
         findings.extend(run_python_bug_checks(code, filename))
-        findings.extend(run_ruff(code, filename))
-        findings.extend(run_bandit(code, filename))
+        ruff_findings, ruff_err = run_ruff(code, filename)
+        findings.extend(ruff_findings)
+        if ruff_err:
+            scanner_errors.append(ruff_err)
+        bandit_findings, bandit_err = run_bandit(code, filename)
+        findings.extend(bandit_findings)
+        if bandit_err:
+            scanner_errors.append(bandit_err)
     elif language in {"javascript", "typescript"}:
         scanners_run.append("sentinel-js-rules")
         findings.extend(run_js_ts(code, filename))
     elif language == "java":
-        scanners_run.extend(["sentinel-java-rules", "sentinel-java-bugs"])
+        scanners_run.extend(["sentinel-java-syntax", "sentinel-java-rules", "sentinel-java-bugs"])
         if shutil.which("javac"):
             scanners_run.append("javac")
-        else:
-            scanner_errors.append("javac not found on PATH; compiler diagnostics skipped.")
         findings.extend(run_java(code, filename))
     elif language in {"c", "cpp"}:
-        scanners_run.extend([f"sentinel-{language}-rules", f"sentinel-{language}-bugs"])
+        scanners_run.extend(
+            [f"sentinel-{language}-syntax", f"sentinel-{language}-rules", f"sentinel-{language}-bugs"]
+        )
         compiler = "g++" if language == "cpp" else "gcc"
         if shutil.which(compiler):
             scanners_run.append(compiler)
-        else:
-            scanner_errors.append(f"{compiler} not found on PATH; compiler diagnostics skipped.")
         findings.extend(run_c_cpp(code, filename, language))
     elif language in _UNIVERSAL_RULES:
         source = f"sentinel-{language}-rules"

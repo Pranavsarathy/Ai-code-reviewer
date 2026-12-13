@@ -65,3 +65,42 @@ def test_real_python_analysis_with_ruff_and_bandit(db_session: AsyncSession) -> 
     assert "bandit" in sources
     assert all(f["confidence"] == "tool_confirmed" for f in body["findings"])
     assert any(f["category"] == "security" and f["cwe"] for f in body["findings"])
+
+
+def test_java_c_cpp_syntax_and_bug_detection(db_session: AsyncSession) -> None:
+    client = TestClient(app)
+    token = client.post("/auth/guest").json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    java_code = (
+        "public class Main {\n"
+        "    public static void main(String[] args) {\n"
+        "        int x = 10 / 0\n"
+        "    }\n"
+        "}\n"
+    )
+    j_res = client.post(
+        "/reviews",
+        headers=headers,
+        json={"filename": "Main.java", "language": "java", "code": java_code},
+    )
+    assert j_res.status_code == 200
+    assert j_res.json()["total_findings"] >= 2
+
+    c_code = '#include <stdio.h>\nint main() {\n    char buf[8];\n    gets(buf);\n    return 0;\n}\n'
+    c_res = client.post(
+        "/reviews",
+        headers=headers,
+        json={"filename": "main.c", "language": "c", "code": c_code},
+    )
+    assert c_res.status_code == 200
+    assert any(f["cwe"] == "CWE-242" for f in c_res.json()["findings"])
+
+    cpp_code = "#include <iostream>\nint main() {\n    int a = 5 / 0;\n    return 0;\n"
+    cpp_res = client.post(
+        "/reviews",
+        headers=headers,
+        json={"filename": "main.cpp", "language": "cpp", "code": cpp_code},
+    )
+    assert cpp_res.status_code == 200
+    assert cpp_res.json()["total_findings"] >= 2
